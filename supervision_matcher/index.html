@@ -1,0 +1,451 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no" />
+  <title>Supervision Matcher (Demo)</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@stlite/browser@0.85.1/build/stlite.css" />
+</head>
+<body>
+  <div id="root"></div>
+
+  <!-- Python app to run in the browser -->
+  <script type="text/x-python" id="app-code">
+"""
+Supervision Matcher - browser version (stlite / Pyodide)
+
+Matches students to thesis supervisors based on the preferences they gave in a survey (CSV export,
+e.g. from Qualtrics).
+"""
+
+import hashlib
+import io
+import random
+
+import pandas as pd
+import streamlit as st
+
+st.set_page_config(page_title="Supervision Matcher", layout="wide")
+
+# Cell values that mean "not chosen" (compared in lower case). Anything else that is not a number
+# (e.g. X, YES, ja, a tick) counts as a mark, and numbers count as ranks.
+NOT_CHOSEN = {"", "na", "n/a", "nan", "none", "null", "no", "n", "nee", "false", "0", "-", "--"}
+
+
+# ---------------------------------------------------------------- functions
+
+@st.cache_data
+def read_survey(data):
+    """Reads the CSV as plain text (nothing is converted, so names and IDs stay exactly as written).
+    Tries comma, semicolon and tab as separator. Returns a DataFrame."""
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = data.decode("cp1252")
+    for sep in (",", ";", "\t"):
+        df = pd.read_csv(io.StringIO(text), sep=sep, dtype=str, keep_default_na=False)
+        if len(df.columns) > 1:
+            break
+    return df
+
+
+def looks_like_qualtrics(df):
+    """Qualtrics exports have two extra header rows: the question text, then a row with {"ImportId": ...}."""
+    return len(df) >= 2 and bool(df.iloc[1].str.contains("ImportId", case=False).any())
+
+
+def read_preferences(row, pref_cols, max_rank):
+    """Reads the preferences of ONE student. Returns (kind, prefs, ignored).
+      kind    'ranked'  at least one number from 1 to max_rank was given -> the ranks are used
+              'marked'  only marks such as X or YES were given            -> all marks count the same (rank 1)
+              'none'    nothing was given
+      prefs   {preference column: rank}
+      ignored number of numeric values above max_rank (they are not used)"""
+    ranked, marked, ignored = {}, [], 0
+    for col in pref_cols:
+        value = str(row[col]).strip()
+        if value.lower() in NOT_CHOSEN:
+            continue
+        number = pd.to_numeric(value, errors="coerce")
+        if pd.isna(number):
+            marked.append(col)
+        elif number <= 0:
+            continue
+        elif number <= max_rank and number == int(number):
+            ranked[col] = int(number)
+        else:
+            ignored += 1
+    if ranked:
+        return "ranked", ranked, ignored
+    if marked:
+        return "marked", {col: 1 for col in marked}, ignored
+    return "none", {}, ignored
+
+
+def match_students(students, prefs, kinds, capacity, predefined, tie_order):
+    """The matching strategy (greedy, low-demand supervisors first).
+      students    student IDs in file order
+      prefs       {student: {supervisor: rank}}
+      kinds       {student: 'ranked' | 'marked' | 'none'}
+      capacity    {supervisor: number of places}
+      predefined  {student: supervisor}  fixed matches, placed first
+      tie_order   {student: position}    decides between students with the same rank
+    Returns (result, overview): result = {student: (supervisor or None, match type)}, overview = list of dicts."""
+    remaining = dict(capacity)
+    result = {}
+
+    # 1. Pre-defined matches use up places first
+    for student, sup in predefined.items():
+        result[student] = (sup, "Pre-defined")
+        remaining[sup] -= 1
+    pool = [s for s in students if s not in result]
+
+    # 2. Demand per supervisor = how many of the remaining students want them (at any rank).
+    #    Score = demand / free places. A LOW score means few students for many places.
+    demand = {sup: sum(sup in prefs[s] for s in pool) for sup in capacity}
+    score = {
+        sup: demand[sup] / remaining[sup] if demand[sup] > 0 and remaining[sup] > 0 else float("inf")
+        for sup in capacity
+    }
+    order = sorted(capacity, key=lambda sup: score[sup])  # lowest score first; ties keep the column order
+
+    # 3. Go through the supervisors in that order and give them the students who ranked them highest
+    left = set(pool)
+    for sup in order:
+        if remaining[sup] <= 0:
+            continue
+        candidates = sorted((s for s in pool if s in left and sup in prefs[s]), key=lambda s: (prefs[s][sup], tie_order[s]))
+        for student in candidates[: remaining[sup]]:
+            rank = prefs[student][sup]
+            result[student] = (sup, f"Choice {rank}" if kinds[student] == "ranked" else "Marked (no ranking)")
+            left.discard(student)
+            remaining[sup] -= 1
+
+    # 4. Everybody else stays without a supervisor
+    for student in left:
+        result[student] = (None, "Not assigned (no usable preferences)" if not prefs[student] else "Not assigned (all choices full)")
+
+    overview = []
+    for sup in capacity:
+        fixed = sum(1 for v in predefined.values() if v == sup)
+        matched = sum(1 for s, (g, t) in result.items() if g == sup and t != "Pre-defined")
+        overview.append({
+            "sup": sup,
+            "Group size": capacity[sup],
+            "Pre-defined": fixed,
+            "Matched by preference": matched,
+            "Free places": capacity[sup] - fixed - matched,
+            "Demand (students who chose them)": demand[sup],
+            "Demand per free place": None if score[sup] == float("inf") else round(score[sup], 2),
+            "Processing order": order.index(sup) + 1 if remaining[sup] + matched > 0 else None,
+        })
+    return result, overview
+
+
+def tag(*parts):
+    """Short fingerprint, used to reset a widget when the things it depends on change."""
+    return hashlib.md5("|".join(map(str, parts)).encode()).hexdigest()[:8]
+
+
+# ---------------------------------------------------------------- UI
+
+st.title("Supervision Matcher")
+st.markdown(
+    "This app is based on Python code initially written for the BA Digital Society programme at FASoS. It matches students to thesis supervisors based on the preferences students gave in a survey."
+    "You can upload a survey export in CSV format from Qualtrics or use any other CSV table, tell the app where to find names and preferences, "
+    "optionally define some matches in advance, and download the result as CSV or Excel. "
+    "Your data is processed in your browser and is not uploaded anywhere. This app is still under construction."
+)
+with st.expander("How the matching works (please read this first)"):
+    st.markdown(
+        "**Repeated submissions:** If a student started the survey more than once, only the latest submission "
+        "(by the submission date column, e.g. Qualtrics *EndDate*) is used. Names must match exactly, and the latest "
+        "submission is not always the most complete one, so please check the list of repeated submissions in step 2 and consider cleaning the data.\n\n"
+        "**How preferences are read:** Every supervisor or supervision theme has one column in the survey. For each student the app looks at "
+        "those columns:\n"
+        "- If the student entered **numbers** (e.g. 1, 2, 3), these are **ranks**: 1 is the first choice. Numbers above "
+        "the *highest rank to consider* (default 3) are ignored. Marks in the same row are ignored too.\n"
+        "- If the student only entered **marks** such as `X` or `YES`, all marked supervisors / themes count as **equally "
+        "preferred**.\n"
+        "- Empty cells and values such as `0`, `no`, `NA` or `-` mean *not chosen*.\n\n"
+        "**How students are matched:**\n"
+        "1. **Pre-defined matches** (step 5) are placed first and use up a place of that supervisor / group.\n"
+        "2. For every supervisor / theme the app counts the *demand*: how many of the remaining students chose them (at any "
+        "rank). Demand divided by the number of free places gives a score. **A low score means few students for many "
+        "places.**\n"
+        "3. Supervisors are processed **from the lowest score to the highest**. Each one receives the students who "
+        "ranked them highest first, until their group is full. A student who has been placed is no longer available "
+        "for the supervisors / themes that follow.\n"
+        "4. Students who could not be placed (no preferences, or all their choices were full) are put in the "
+        "*not assigned* group.\n\n"
+        "**Matching rationale:** This matching strategy balances out demand gaps between supervisors / themes and is not purely mathematical."
+        "This means that a student can end up with a lower choice even though a higher choice still "
+        "had a free place when that supervisor's turn came. This protection of low-demand options, however, is justified when choices are limited. "
+        "With just three preferences in a pool of 20 or more, we can ensure that almost all students are assigned to one of their top 3 choices."
+        "Students with the same rank for a supervisor / theme are ordered by their position in the file (or randomly, if you choose that in step 4)."
+    )
+
+# 1. upload
+st.subheader("1. Upload the survey export")
+upload = st.file_uploader("CSV file", type=["csv", "txt"])
+if not upload:
+    st.info("Upload a CSV file to get started.")
+    st.stop()
+data = upload.getvalue()
+sig = tag(hashlib.md5(data).hexdigest())
+if st.session_state.get("sig") != sig:  # a new file: forget the pre-defined matches of the previous one
+    st.session_state["sig"], st.session_state["pre"], st.session_state["pre_next"] = sig, [], 1
+
+try:
+    raw = read_survey(data)
+except Exception as exc:
+    st.error(f"Could not read the file: {exc}")
+    st.stop()
+qualtrics = st.checkbox(
+    "Thanks for your valid upload! Please check in the preview that the data have been parsed correctly.",
+    value=looks_like_qualtrics(raw),
+    key=f"qualtrics_{sig}",
+)
+questions = raw.iloc[0] if qualtrics else None
+answers = raw.iloc[2:].reset_index(drop=True) if qualtrics else raw
+if answers.empty:
+    st.error("The file contains no answers.")
+    st.stop()
+st.caption(f"{len(answers)} rows, {len(answers.columns)} columns. First rows:")
+st.dataframe(answers.head(5), use_container_width=True, hide_index=True)
+
+# 2. columns
+st.subheader("2. Where is what?")
+cols = list(answers.columns)
+student_col = st.selectbox("Select column with the student names or IDs (must be unique):", cols, key=f"student_{sig}")
+quick = st.text_input(
+    "Quick select: all columns whose name contains (optional):", placeholder="e.g. Preferences",
+    help="Fills the list below. You can still add or remove columns by hand.",
+).strip()
+default = [c for c in cols if quick and quick.lower() in c.lower() and c != student_col]
+pref_cols = st.multiselect(
+    "Select all columns with the student preferences (one column per supervisor or theme):", [c for c in cols if c != student_col],
+    default=default, key=f"pref_{sig}_{student_col}_{quick}",
+)
+extra_cols = st.multiselect(
+    "Other columns to copy into the result file (optional, e.g. special circumstances):",
+    [c for c in cols if c != student_col and c not in pref_cols], key=f"extra_{sig}_{tag(*pref_cols)}",
+)
+date_options = ["(none)"] + [c for c in cols if c != student_col]
+auto_date = next((c for c in date_options if c.lower() == "enddate"), "(none)")
+date_col = st.selectbox(
+    "Column with the submission date to keep only the latest submission of each student:", date_options,
+    index=date_options.index(auto_date), key=f"date_{sig}_{student_col}",
+    help="Qualtrics: EndDate, for example 2026-01-20 06:39:03. Choose (none) to switch this off.",
+)
+if date_col != "(none)":
+    st.info(
+        "**Repeated submissions are handled automatically.** If the same student name appears more than once "
+        f"(e.g. because a student aborted the survey and started again), only the **latest** submission according to "
+        f"*{date_col}* is used."
+    )
+    st.warning(
+        "**Please check manually!** (1) Names are compared exactly (apart from leading and trailing spaces): spelling "
+        "variants such as *Anna de Vries* and *Anna De Vries* are treated as different students, so a repeated "
+        "submission may be missed, and two different students with the same name would be merged. (2) The latest "
+        "submission is not necessarily the most complete one. A student may have aborted the second attempt. The list "
+        "of repeated submissions below helps you to check."
+    )
+if not pref_cols:
+    st.warning("Please choose at least one preference column.")
+    st.stop()
+
+answers = answers.copy()
+answers[student_col] = answers[student_col].str.strip()
+answers = answers[answers[student_col] != ""].reset_index(drop=True)
+if date_col != "(none)":
+    answers["_date"] = pd.to_datetime(answers[date_col], errors="coerce")
+    answers["_filled"] = answers[pref_cols].apply(lambda r: sum(str(v).strip().lower() not in NOT_CHOSEN for v in r), axis=1)
+    # sort by date (unreadable dates count as oldest; equal dates keep the file order) and keep the last row per student
+    keep = answers.sort_values("_date", kind="stable", na_position="first").drop_duplicates(student_col, keep="last").index
+    repeated = answers[answers.duplicated(student_col, keep=False)]
+    if not repeated.empty:
+        check = pd.DataFrame({
+            "Student": repeated[student_col], "Submission date": repeated[date_col],
+            "Preferences filled in": repeated["_filled"], "Used": ["yes" if i in keep else "no (older)" for i in repeated.index],
+        }).sort_values(["Student", "Submission date"])
+        n_students = check["Student"].nunique()
+        st.success(f"{len(repeated) - n_students} older submission(s) of {n_students} student(s) were left out. The latest one of each was kept.")
+        if repeated["_date"].isna().any():
+            st.warning(f"{int(repeated['_date'].isna().sum())} repeated submission(s) have a date that could not be read. They count as the oldest.")
+        with st.expander(f"Repeated submissions ({n_students} students): check these manually"):
+            st.dataframe(check, use_container_width=True, hide_index=True)
+    answers = answers.loc[sorted(keep)].reset_index(drop=True).drop(columns=["_date", "_filled"])
+students = list(answers[student_col])
+duplicates = sorted({s for s in students if students.count(s) > 1})
+if duplicates:
+    st.error(
+        f"The student column contains duplicates (e.g. {', '.join(duplicates[:5])}). Please choose a column with "
+        "unique values, or choose a submission date column above to keep only the latest submission of each student."
+    )
+    st.stop()
+
+# 3. supervisors and group sizes
+st.subheader("3. Supervisors and group sizes")
+st.caption(
+    "Every preference column stand for one supervisor or theme. Edit the names and group sizes in the table below "
+    "or paste cells from Excel. A group size of 0 removes a supervisor."
+)
+c1, c2 = st.columns(2)
+default_size = c1.number_input("Default group size (places per supervisor)", 0, 200, 5)
+from_questions = questions is not None and c2.radio(
+    "Supervisor names / themes are taken from", ["Column names", "Question text (2nd row of the Qualtrics export)"],
+).startswith("Question")
+names = [(str(questions[c]).strip() or c) if from_questions else c for c in pref_cols]
+table = pd.DataFrame({"Preference column": pref_cols, "Supervisor": names, "Group size": default_size})
+edited = st.data_editor(
+    table, hide_index=True, use_container_width=True, disabled=["Preference column"],
+    key=f"sup_{sig}_{tag(*pref_cols, from_questions, default_size)}",
+    column_config={"Group size": st.column_config.NumberColumn("Group size", min_value=0, step=1, format="%d")},
+)
+labels = [str(x).strip() for x in edited["Supervisor"]]
+if "" in labels or len(set(labels)) < len(labels):
+    st.error("Every supervisor or theme needs a name, and no two can have the same name.")
+    st.stop()
+label_of = dict(zip(pref_cols, labels))
+column_of = {label: col for col, label in label_of.items()}
+capacity = {col: int(size) if pd.notna(size) else 0 for col, size in zip(pref_cols, edited["Group size"])}
+
+# 4. settings
+st.subheader("4. Settings")
+c1, c2, c3 = st.columns(3)
+max_rank = c1.number_input("Highest rank to consider", 1, 20, 3, help="Numbers above this value are ignored.")
+tie_break = c2.radio("Students with the same rank for a supervisor are ordered", ["As in the file", "Randomly"])
+seed = c2.number_input("Random seed", 0, 10**6, 1, disabled=tie_break == "As in the file", help="The same seed gives the same result again.")
+unassigned_label = c3.text_input("Name of the group for students without a supervisor", "Not assigned")
+
+# 5. pre-defined matches
+st.subheader("5. Pre-defined matches (optional)")
+st.caption(
+    "Use this for students who may work with a specific supervisor / group, for example resit students continuing with "
+    "the same topic. These students are placed first and use up a place of that supervisor or theme."
+)
+
+
+def add_pre():
+    st.session_state["pre"].append(st.session_state["pre_next"])
+    st.session_state["pre_next"] += 1
+
+
+def remove_pre(i):
+    st.session_state["pre"].remove(i)
+
+
+sup_tag = tag(*labels)
+predefined = {}
+for i in st.session_state["pre"]:
+    with st.container(border=True):
+        c1, c2, c3 = st.columns([3, 3, 1])
+        s = c1.selectbox("Student", students, index=None, placeholder="Choose a student", key=f"pre_s_{i}_{sig}")
+        t = c2.selectbox("Supervisor", labels, index=None, placeholder="Choose a supervisor", key=f"pre_t_{i}_{sup_tag}")
+        c3.write("")
+        c3.write("")
+        c3.button("Remove", key=f"pre_rm_{i}", on_click=remove_pre, args=(i,))
+    if s and t:
+        if s in predefined:
+            st.warning(f"{s} appears more than once. Only the first match is used.")
+        else:
+            predefined[s] = column_of[t]
+st.button("＋ Add a pre-defined match", on_click=add_pre)
+
+# ---- 6. matching
+st.subheader("6. Result")
+parsed = {s: read_preferences(row, pref_cols, max_rank) for s, (_, row) in zip(students, answers.iterrows())}
+kinds = {s: p[0] for s, p in parsed.items()}
+prefs = {s: p[1] for s, p in parsed.items()}
+# Supervisors with group size 0 are removed from the matching
+active = [col for col in pref_cols if capacity[col] > 0]
+prefs = {s: {c: r for c, r in p.items() if c in active} for s, p in prefs.items()}
+if not active:
+    st.warning("All group sizes are 0.")
+    st.stop()
+
+ranked, marked = sum(k == "ranked" for k in kinds.values()), sum(k == "marked" for k in kinds.values())
+none = [s for s, k in kinds.items() if k == "none"]
+ignored = sum(p[2] for p in parsed.values())
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Students", len(students))
+c2.metric("Gave ranks (numbers)", ranked)
+c3.metric("Gave marks only (X, YES...)", marked)
+c4.metric("No usable preferences", len(none))
+if marked:
+    st.info(f"{marked} student(s) used marks without numbers. All the supervisors / themes they marked count as equally preferred.")
+if ignored:
+    st.caption(f"{ignored} numeric value(s) above {max_rank} were ignored.")
+if none:
+    with st.expander(f"Students without any usable preference ({len(none)}). Check whether they filled in the survey correctly."):
+        st.write(", ".join(none))
+
+tie_order = {s: i for i, s in enumerate(students)}
+if tie_break == "Randomly":
+    positions = list(range(len(students)))
+    random.Random(int(seed)).shuffle(positions)
+    tie_order = dict(zip(students, positions))
+fixed = {s: c for s, c in predefined.items() if capacity[c] > 0}
+if len(fixed) < len(predefined):
+    st.warning("Some pre-defined matches point to a supervisor with group size 0 and are ignored.")
+result, overview = match_students(
+    students, {s: prefs[s] for s in students}, kinds, {c: capacity[c] for c in active}, fixed, tie_order
+)
+
+out = answers[[student_col] + extra_cols].copy()
+out["Supervision group"] = [label_of[result[s][0]] if result[s][0] else unassigned_label for s in students]
+out["Match type"] = [result[s][1] for s in students]
+summary = pd.DataFrame(overview)
+summary.insert(0, "Supervisor", [label_of[c] for c in summary.pop("sup")])
+
+over = summary[summary["Free places"] < 0]
+if not over.empty:
+    st.warning("Too many pre-defined matches for: " + ", ".join(over["Supervisor"]) + ". These groups are larger than their group size.")
+n_unassigned = int(out["Match type"].str.startswith("Not assigned").sum())
+st.success(f"{len(students) - n_unassigned} of {len(students)} students were matched, {n_unassigned} were not assigned.")
+st.dataframe(out, use_container_width=True, hide_index=True)
+
+c1, c2 = st.columns(2)
+with c1:
+    st.markdown("**How the students were matched**")
+    st.dataframe(out["Match type"].value_counts().rename("Students").to_frame(), use_container_width=True)
+with c2:
+    st.markdown("**Supervisors**, in the order they were processed (1 = lowest demand per place)")
+    st.dataframe(summary.sort_values("Processing order", na_position="last"), use_container_width=True, hide_index=True)
+
+# ---- 7. download
+st.subheader("7. Download")
+file_name = st.text_input("File name (without extension)", "Supervision_Assignments").strip() or "Supervision_Assignments"
+buffer = io.BytesIO()
+with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+    out.to_excel(writer, sheet_name="Assignments", index=False)
+    summary.to_excel(writer, sheet_name="Supervisors", index=False)
+c1, c2 = st.columns(2)
+c1.download_button(
+    "Download as CSV", data=out.to_csv(index=False).encode("utf-8-sig"), file_name=f"{file_name}.csv",
+    mime="text/csv", type="primary",
+)
+c2.download_button(
+    "Download as Excel (with a second sheet about the supervisors)", data=buffer.getvalue(), file_name=f"{file_name}.xlsx",
+    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+)
+  </script>
+
+  <script type="module">
+    import { mount } from "https://cdn.jsdelivr.net/npm/@stlite/browser@0.85.1/build/stlite.js";
+    mount(
+      {
+        entrypoint: "streamlit_app.py",
+        requirements: ["openpyxl"],
+        files: { "streamlit_app.py": document.getElementById("app-code").textContent },
+        streamlitConfig: {
+          "client.toolbarMode": "viewer",
+          "theme.primaryColor": "#1F4E79",
+        },
+      },
+      document.getElementById("root"),
+    );
+  </script>
+</body>
+</html>
